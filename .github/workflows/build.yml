@@ -1,0 +1,68 @@
+name: Build APK
+on:
+  push:
+    paths: ['*.zip']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Unzip project
+        run: |
+          Z=$(git diff --name-only HEAD~1 HEAD 2>/dev/null | grep -i '\.zip$' | head -1 || true)
+          [ -z "$Z" ] && Z=$(ls -t *.zip | head -1)
+          echo "Using $Z"
+          rm -rf work && mkdir work
+          unzip -q -o "$Z" -d work -x '.github/*' '__MACOSX/*'
+          S=$(find work -name settings.gradle.kts | head -1)
+          echo "PROJ=$(dirname "$S")" >> $GITHUB_ENV
+
+      - name: Fixed signing key
+        run: |
+          if [ ! -f signing/keystore.jks ]; then
+            mkdir -p signing
+            keytool -genkeypair -keystore signing/keystore.jks -storepass dockglass -keypass dockglass -alias key -keyalg RSA -keysize 2048 -validity 36500 -dname "CN=DockGlass"
+            git config user.name github-actions
+            git config user.email actions@github.com
+            git add signing/keystore.jks
+            git commit -m "Add signing key [skip ci]"
+            git push
+          fi
+
+      - name: Patch signing and version
+        run: |
+          F="$PROJ/app/build.gradle.kts"
+          KS="$GITHUB_WORKSPACE/signing/keystore.jks"
+          sed -i "s|versionCode = .*|versionCode = ${{ github.run_number }}|" "$F"
+          sed -i "s|versionName = .*|versionName = \"1.${{ github.run_number }}\"|" "$F"
+          sed -i "s|^    buildTypes {|    signingConfigs {\n        create(\"fixed\") {\n            storeFile = file(\"$KS\")\n            storePassword = \"dockglass\"\n            keyAlias = \"key\"\n            keyPassword = \"dockglass\"\n        }\n    }\n    buildTypes {\n        getByName(\"debug\") { signingConfig = signingConfigs.getByName(\"fixed\") }|" "$F"
+
+      - name: Build
+        run: cd "$PROJ" && gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DockGlass-apk
+          path: ${{ env.PROJ }}/app/build/outputs/apk/debug/*.apk
+
+      - name: Release (direct APK link)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "v${{ github.run_number }}" "$PROJ"/app/build/outputs/apk/debug/*.apk \
+            --title "Build ${{ github.run_number }}" --notes "auto build"
